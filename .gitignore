@@ -1,0 +1,23 @@
+# build output
+build/
+release/
+*.nro
+*.nacp
+*.elf
+tests/host_test
+__pycache__/
+*.pyc
+
+# never commit game files, keys or logs
+*.nsp
+*.nsz
+*.xci
+*.nca
+*.tik
+*.cert
+prod.keys
+title.keys
+*.keys
+sharebridge-log.txt
+sharebridge.log
+*.log
