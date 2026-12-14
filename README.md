@@ -3,7 +3,7 @@ ShareBridge 1.0
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/A4G12CDTMO)
 
-Pass game UPDATES between Nintendo Switch consoles, and between a console and a PC,
+Transfer game UPDATES between Nintendo Switch consoles, and between a console and a PC,
 on the same network or far apart. ShareBridge uses the consoles' own "Match Version
 with Local Users" transfer, so the console itself builds, checks and installs the
 update; ShareBridge only connects the two sides.
