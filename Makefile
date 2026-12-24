@@ -17,8 +17,9 @@ S2_ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 # zlib (game names that newer games store compressed); the portlibs build is
 # plain AArch64 code, used by both builds.
 ZLIB    := $(DEVKITPRO)/portlibs/switch
-SRC     := source/main.c source/link.c
-HDR     := source/link.h
+S2LIBS  := $(DEVKITPRO)/portlibs/switch2
+SRC     := source/main.c source/link.c source/patch_version.c
+HDR     := source/link.h source/patch_version.h
 
 all: ShareBridge-switch1.nro
 switch2: ShareBridge-switch2.nro
@@ -31,8 +32,9 @@ build/s1.elf: $(SRC) $(HDR) Makefile
 
 build/s2.elf: $(SRC) $(HDR) Makefile
 	mkdir -p build
-	$(CC) $(COMMON) -D__SWITCH2__ $(S2_ARCH) -I$(DEVKITPRO)/libounce/include -I$(ZLIB)/include $(SRC) \
-	  -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections -L$(ZLIB)/lib -lz -L$(DEVKITPRO)/libounce/lib -lnx -o $@
+	$(CC) $(COMMON) -D__SWITCH2__ $(S2_ARCH) -I$(DEVKITPRO)/libounce/include -I$(S2LIBS)/include -I$(ZLIB)/include $(SRC) \
+	  -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections -Wl,--wrap=smGetServiceWrapper \
+	  -L$(S2LIBS)/lib -L$(ZLIB)/lib -L$(DEVKITPRO)/libounce/lib -lkaihen -lz -lnx -o $@
 
 build/sb.nacp: Makefile
 	mkdir -p build
@@ -49,7 +51,13 @@ build/host_test: tests/host_test.c source/link.c $(HDR) Makefile
 	cc -std=gnu11 -O2 -g -Wall -Wextra -Wno-missing-field-initializers -Isource \
 	  tests/host_test.c source/link.c -lpthread -o $@
 
-test: build/host_test
+build/patch_version_test: tests/patch_version_test.c source/patch_version.c source/patch_version.h tests/fakes/switch.h Makefile
+	mkdir -p build
+	cc -std=gnu11 -O2 -g -Wall -Wextra -Werror -Itests/fakes -Isource \
+	  tests/patch_version_test.c source/patch_version.c -o $@
+
+test: build/host_test build/patch_version_test
+	./build/patch_version_test
 	sh tests/run_tests.sh
 
 REL := release/ShareBridge-$(VERSION)

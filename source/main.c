@@ -48,8 +48,12 @@
 
 #include <switch.h>
 #include <zlib.h>
+#ifdef __SWITCH2__
+#include <kaihen.h>
+#endif
 
 #include "link.h"
+#include "patch_version.h"
 
 #ifdef __SWITCH2__
 #define PLATFORM "Switch 2 / kaiHEN"
@@ -129,6 +133,85 @@ static void lrc(const char *what, Result rc) {
     lg("%s: rc=0x%08x (%04u-%04u)", what, rc, 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
 }
 
+void sb_pv_log(const char *fmt, ...) {
+    if (!g_log) return;
+    char text[600], clean[600];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(text, sizeof(text), fmt, a);
+    va_end(a);
+    plain(clean, sizeof(clean), text);
+    fprintf(g_log, "%s\n", clean);
+    fflush(g_log);
+}
+
+#ifdef __SWITCH2__
+/* Route NCM and AVM service lookups through kaiHEN's SM proxy (same pattern as
+   local-update-tool) so Switch 2 donor games without ncm/avm NPDM permissions
+   can still read/lower NCM patch metadata and reset AVM launch version. */
+static Service g_hen, g_sm_proxy;
+static bool g_sm_proxy_ready;
+
+static void kaihen_sm_init(void) {
+    Service ro = {0};
+    Result rc = kaihenGetRoSession(&ro);
+    lrc("kaihenGetRoSession", rc);
+    if (R_FAILED(rc)) return;
+    rc = kaihenOpenHomebrewSession(&ro, &g_hen);
+    lrc("kaihenOpenHomebrewSession", rc);
+    if (R_FAILED(rc)) return;
+    HenStatus st = {0};
+    rc = henGetStatus(&g_hen, &st);
+    lrc("henGetStatus", rc);
+    if (R_SUCCEEDED(rc)) {
+        lg("kaiHEN protocol=%u init_rc=0x%08x", st.protocol_version, st.initialization_result);
+        rc = st.initialization_result;
+    }
+    if (R_SUCCEEDED(rc)) {
+        Handle h = INVALID_HANDLE;
+        rc = henGetServiceManager(&g_hen, &h);
+        lrc("henGetServiceManager", rc);
+        if (R_SUCCEEDED(rc)) {
+            serviceCreate(&g_sm_proxy, h);
+            g_sm_proxy_ready = true;
+        }
+    }
+}
+
+static void kaihen_sm_exit(void) {
+    g_sm_proxy_ready = false;
+    /* Borrowed SM session handle: close our kernel handle directly without
+       sending CMIF Close on HEN's shared SM session. */
+    if (g_sm_proxy.session != INVALID_HANDLE) {
+        svcCloseHandle(g_sm_proxy.session);
+        memset(&g_sm_proxy, 0, sizeof(g_sm_proxy));
+    }
+    serviceClose(&g_hen);
+}
+
+Result __real_smGetServiceWrapper(Service *out, SmServiceName name);
+Result __wrap_smGetServiceWrapper(Service *out, SmServiceName name) {
+    if (g_sm_proxy_ready) {
+        static const char *const names[] = { "avm", "ncm" };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            if (smServiceNamesAreEqual(name, smEncodeName(names[i]))) {
+                Handle h = INVALID_HANDLE;
+                Result rc = serviceDispatchIn(&g_sm_proxy, 1, name,
+                    .out_handle_attrs = { SfOutHandleAttr_HipcMove },
+                    .out_handles = &h);
+                if (R_SUCCEEDED(rc)) {
+                    serviceCreate(out, h);
+                    return rc;
+                }
+                lg("kaiHEN SM proxy for %s failed: rc=0x%08x (fallback to sm:)", names[i], rc);
+                break;
+            }
+        }
+    }
+    return __real_smGetServiceWrapper(out, name);
+}
+#endif
+
 /* Title bar across the top; clears the screen. */
 static void header(const char *screen) {
     consoleClear();
@@ -152,7 +235,8 @@ static void section(const char *name) {
 static void keys(const char *text) {
     static const struct { const char *key, *color; } k[] = {
         { "(A)", C_GREEN }, { "(B)", C_RED }, { "(X)", C_CYAN }, { "(Y)", C_YELLOW },
-        { "(L)", C_WHITE }, { "(R)", C_WHITE }, { "(ZR)", C_WHITE }, { "(+)", C_WHITE },
+        { "(L)", C_WHITE }, { "(R)", C_WHITE }, { "(ZL)", C_WHITE }, { "(ZR)", C_WHITE },
+        { "(+)", C_WHITE },
     };
     const char *p = text;
     while (*p) {
@@ -199,8 +283,8 @@ static void support_note(void) {
 /* Only the buttons this app uses. Stick directions are "buttons" too, and
    a drifting stick fires them constantly. */
 #define USED_BUTTONS (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y | \
-                      HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZR | HidNpadButton_Plus | \
-                      HidNpadButton_Up | HidNpadButton_Down)
+                      HidNpadButton_L | HidNpadButton_R | HidNpadButton_ZL | HidNpadButton_ZR | \
+                      HidNpadButton_Plus | HidNpadButton_Up | HidNpadButton_Down)
 
 static u64 buttons(void) {
     padUpdate(&g_pad);
@@ -675,8 +759,26 @@ static int cmp_title(const void *a, const void *b) {
     return strcasecmp(x->name, y->name);
 }
 
+static bool is_on_gamecard(u64 id) {
+    Result rc = nsEnsureGameCardAccess();
+    if (R_FAILED(rc)) return false;
+    u64 card_ids[16] = {0};
+    s32 n = 0;
+    rc = nsListApplicationIdOnGameCard(card_ids, 16, &n);
+    if (R_FAILED(rc) || n <= 0) return false;
+    if (n > 16) n = 16;
+    for (s32 i = 0; i < n; i++) {
+        if (card_ids[i] == id) {
+            lg("%016lX: found on inserted gamecard", id);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The system knows the game: installed, or played from a cartridge (a cartridge
-   game has an application record but nothing installed, until its update). */
+   game has an application record but nothing installed, until its update), or
+   currently inserted in the gamecard slot. */
 static bool has_record(u64 id) {
     static NsApplicationRecord recs[MAX_TITLES];
     s32 n = 0;
@@ -686,12 +788,13 @@ static bool has_record(u64 id) {
             lg("%016lX: application record found (cartridge or installed)", id);
             return true;
         }
+    if (is_on_gamecard(id)) return true;
     lg("%016lX: no application record (rc=0x%08x, %d records)", id, rc, n);
     return false;
 }
 
-static void list_titles(void) {
-    header("SEND");
+static void list_titles(const char *screen) {
+    header(screen);
     msg(M_STEP, "Reading the installed games ...");
     static NsApplicationRecord recs[MAX_TITLES];
     s32 n = 0;
@@ -710,13 +813,13 @@ static void list_titles(void) {
     qsort(g_titles, g_title_count, sizeof(Title), cmp_title);
 }
 
-static int choose_title(void) {
+static int choose_title(const char *screen, const char *action_hint, bool require_update) {
     int sel = 0;
     const int rows = 30;
     int sendable = 0;
     for (int i = 0; i < g_title_count; i++) sendable += g_titles[i].update_version != 0;
     for (;;) {
-        header("SEND: choose a game");
+        header(screen);
         printf("  " C_GRAY "  %-62s %10s" C_RESET "\n", "GAME", "UPDATE");
         rule();
         int first = sel - rows / 2;
@@ -733,7 +836,7 @@ static int choose_title(void) {
             if (i == sel)
                 printf("  " C_SELECT "> %-62.62s %10s " C_RESET "\n", t->name, v);
             else
-                printf("    %s%-62.62s %10s" C_RESET "\n", t->update_version ? C_WHITE : C_GRAY, t->name, v);
+                printf("    %s%-62.62s %10s" C_RESET "\n", (t->update_version || !require_update) ? C_WHITE : C_GRAY, t->name, v);
         }
         rule();
         const Title *t = &g_titles[sel];
@@ -742,13 +845,17 @@ static int choose_title(void) {
             char v[40];
             version_text(v, t->update_version);
             printf("  " C_GRAY "%016lX" C_RESET "   update %s  " C_GRAY "%s" C_RESET "\n", t->id, t->display, v);
-        } else {
+        } else if (require_update) {
             printf("  " C_GRAY "%016lX" C_RESET "   " C_YELLOW "no update installed: nothing to send" C_RESET "\n", t->id);
+        } else {
+            printf("  " C_GRAY "%016lX" C_RESET "   " C_GRAY "no update installed (will still reset launch version)" C_RESET "\n", t->id);
         }
         printf("\n  ");
-        keys("(A) send this update   (B) back   Up/Down move   (L)/(R) page");
+        char bar[128];
+        snprintf(bar, sizeof(bar), "%s   (B) back   Up/Down move   (L)/(R) page", action_hint);
+        keys(bar);
         printf(C_GRAY "   %d of %d" C_RESET "\n", sel + 1, g_title_count);
-        printf("  " C_GRAY "%d game(s) have an update to send; they are listed first." C_RESET "\n", sendable);
+        printf("  " C_GRAY "%d game(s) have an update installed; they are listed first." C_RESET "\n", sendable);
         consoleUpdate(NULL);
         for (;;) {
             if (!appletMainLoop()) return -1;
@@ -757,7 +864,7 @@ static int choose_title(void) {
             if (k & HidNpadButton_Up) { if (sel > 0) sel--; break; }
             if (k & HidNpadButton_R) { sel = sel + rows < g_title_count ? sel + rows : g_title_count - 1; break; }
             if (k & HidNpadButton_L) { sel = sel > rows ? sel - rows : 0; break; }
-            if ((k & HidNpadButton_A) && g_titles[sel].update_version) return sel;
+            if ((k & HidNpadButton_A) && (!require_update || g_titles[sel].update_version)) return sel;
             if (k & HidNpadButton_B) return -1;
             svcSleepThread(16000000);
         }
@@ -1387,12 +1494,12 @@ static void close_link(SbLink *link, bool bye, Result rc) {
 /* ================================================================== SEND */
 
 static void do_send(void) {
-    list_titles();
+    list_titles("SEND");
     if (!g_title_count) {
         msg(M_ERR, "No installed games found (see the log).");
         return;
     }
-    int sel = choose_title();
+    int sel = choose_title("SEND: choose a game", "(A) send this update", true);
     if (sel < 0) return;
     const Title *t = &g_titles[sel];
 
@@ -1738,6 +1845,36 @@ static void do_receive(void) {
         lrc("CommitReceiveApplication", rc);
         result_line("install", rc);
         if (R_SUCCEEDED(rc)) {
+            SbPatchAdjustInfo adj = {0};
+            Result prc = sb_adjust_patch_system_version(offer.application_id, offer.keys,
+                                                        offer.key_count, &adj);
+            lrc("AdjustPatchSystemVersion", prc);
+            if (R_FAILED(prc)) {
+                msg(M_WARN, "Firmware requirement check failed (0x%08x). See log.", prc);
+            } else if (adj.lowered) {
+                char from_s[24], to_s[24];
+                sb_format_sysver(from_s, sizeof(from_s), adj.max_original_sysver);
+                sb_format_sysver(to_s, sizeof(to_s), adj.installed_sysver);
+                msg(M_OK, "Firmware requirement lowered (%s -> %s) on %u record(s)",
+                    from_s, to_s, adj.lowered);
+            } else {
+                msg(M_OK, "Firmware requirement OK (no lowering needed)");
+            }
+
+            bool launch_reset = false;
+            u32 prev_launch_req = 0;
+            Result lvrc = sb_maybe_reset_launch_version(offer.application_id,
+                                                        mine.update_version,
+                                                        offer.update_version,
+                                                        &launch_reset,
+                                                        &prev_launch_req);
+            lrc("MaybeResetLaunchVersion", lvrc);
+            if (R_FAILED(lvrc)) {
+                msg(M_WARN, "Launch version reset failed (0x%08x). See log.", lvrc);
+            } else if (launch_reset) {
+                msg(M_OK, "Launch version requirement reset (downgrade allowed)");
+            }
+
             msg(M_OK, C_GREEN "Installed :D" C_RESET);
             support_note();
         }
@@ -1749,6 +1886,62 @@ static void do_receive(void) {
 done:
     if (stopper_ok) nsRequestServerStopperClose(&stopper);
     close(info);
+}
+
+/* =================================================== LOWER INSTALLED */
+
+static void do_lower_installed(void) {
+    list_titles("LOWER VERSION");
+    if (!g_title_count) {
+        msg(M_ERR, "No games found (see the log).");
+        return;
+    }
+    int sel = choose_title("LOWER VERSION: choose a game",
+                           "(A) lower firmware & launch version", false);
+    if (sel < 0) return;
+    const Title *t = &g_titles[sel];
+
+    header("LOWER VERSION");
+    char v[40];
+    version_text(v, t->update_version);
+    printf("  " C_GRAY "GAME    " C_RESET C_WHITE "%.68s" C_RESET "\n", t->name);
+    printf("  " C_GRAY "UPDATE  " C_RESET "%s  " C_GRAY "%s   %016lX" C_RESET "\n",
+           t->display[0] ? t->display : "none", v, t->id);
+    rule();
+    printf("\n");
+    consoleUpdate(NULL);
+    lg("[LOWER] %s %016lX update=%u", t->name, t->id, t->update_version);
+
+    if (t->update_version) {
+        SbPatchAdjustInfo adj = {0};
+        Result prc = sb_adjust_installed_patches(t->id, &adj);
+        lrc("AdjustInstalledPatches", prc);
+        if (R_FAILED(prc)) {
+            msg(M_ERR, "Firmware requirement lowering failed (0x%08x). See log.", prc);
+        } else if (adj.lowered) {
+            char from_s[24], to_s[24];
+            sb_format_sysver(from_s, sizeof(from_s), adj.max_original_sysver);
+            sb_format_sysver(to_s, sizeof(to_s), adj.installed_sysver);
+            msg(M_OK, "Firmware requirement lowered (%s -> %s) on %u of %u patch record(s)",
+                from_s, to_s, adj.lowered, adj.checked);
+        } else {
+            char req_s[24], inst_s[24];
+            sb_format_sysver(req_s, sizeof(req_s), adj.max_original_sysver);
+            sb_format_sysver(inst_s, sizeof(inst_s), adj.installed_sysver);
+            msg(M_OK, "Firmware requirement already OK (patch needs %s, console is %s)",
+                req_s, inst_s);
+        }
+    } else {
+        msg(M_PLAIN, "No installed patch record (skipping NCM firmware check)");
+    }
+
+    Result lvrc = sb_reset_launch_version(t->id);
+    lrc("ResetLaunchVersion", lvrc);
+    if (R_FAILED(lvrc)) {
+        msg(M_WARN, "Launch version reset failed (0x%08x). See log.", lvrc);
+    } else {
+        msg(M_OK, "Launch version requirement reset to 0");
+    }
 }
 
 /* ================================================================== main */
@@ -1780,9 +1973,11 @@ static void main_screen(void) {
     section("WHAT TO DO");
     printf("   "); keys("(X)  SEND an update from this console\n");
     printf("   "); keys("(Y)  RECEIVE an update on this console (from a console or a PC)\n");
+    printf("   "); keys("(ZL) LOWER firmware / launch requirement for an installed update\n");
     printf("   "); keys("(+)  quit\n");
 
     printf("\n\n  " C_GRAY "Use ShareBridge 1.0 on both consoles and on the PC." C_RESET "\n");
+    printf("  " C_GRAY "RECEIVE automatically lowers required firmware (NCM) & launch version." C_RESET "\n");
     printf("  " C_GRAY "Log: " APP_DIR "/log.txt" C_RESET "\n");
     consoleUpdate(NULL);
 }
@@ -1797,6 +1992,9 @@ int main(void) {
     lg("==== ShareBridge " VERSION " (" PLATFORM ") HOS %u.%u.%u", HOSVER_MAJOR(hosversionGet()),
        HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()));
     load_config();
+#ifdef __SWITCH2__
+    kaihen_sm_init();
+#endif
     lrc("nsInitialize", nsInitialize());
     appletHook(&g_hook, on_applet, NULL);
     lrc("resume message", appletSetRestartMessageEnabled(true));
@@ -1827,10 +2025,11 @@ int main(void) {
                 keyboard("Room code", "the same number on both consoles", g_room, sizeof(g_room), true);
             continue;
         }
-        if (!(k & (HidNpadButton_X | HidNpadButton_Y))) continue;
+        if (!(k & (HidNpadButton_X | HidNpadButton_Y | HidNpadButton_ZL))) continue;
         keep_awake(true);
         if (k & HidNpadButton_X) do_send();
-        else do_receive();
+        else if (k & HidNpadButton_Y) do_receive();
+        else do_lower_installed();
         keep_awake(false);
         printf("\n");
         msg(M_PLAIN, C_GRAY "Press any button to go back." C_RESET);
@@ -1838,6 +2037,9 @@ int main(void) {
     }
     socketExit();
     nsExit();
+#ifdef __SWITCH2__
+    kaihen_sm_exit();
+#endif
     if (g_log) fclose(g_log);
     consoleExit(NULL);
     return 0;
